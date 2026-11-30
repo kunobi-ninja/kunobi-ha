@@ -65,6 +65,7 @@ use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::Client;
 use kube::api::{Api, ObjectMeta, PostParams};
 use tokio::sync::watch;
@@ -745,13 +746,10 @@ impl Drop for LeaderGuard {
 // Internals
 // ---------------------------------------------------------------------------
 
-fn chrono_to_timestamp(dt: chrono::DateTime<chrono::Utc>) -> Result<k8s_openapi::jiff::Timestamp> {
-    k8s_openapi::jiff::Timestamp::from_second(dt.timestamp())
-        .map_err(|e| Error::Timestamp(e.to_string()))
-}
-
-fn timestamp_to_chrono(ts: &k8s_openapi::jiff::Timestamp) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::from_timestamp(ts.as_second(), 0)
+fn whole_seconds(timestamp: Timestamp) -> Result<Timestamp> {
+    // Keep the whole-second representation used by existing leases.
+    let seconds = timestamp.as_second() - i64::from(timestamp.subsec_nanosecond() < 0);
+    Timestamp::from_second(seconds).map_err(|error| Error::Timestamp(error.to_string()))
 }
 
 fn lease_duration_seconds(lease_duration: Duration) -> Result<i32> {
@@ -782,12 +780,8 @@ fn lease_duration_seconds(lease_duration: Duration) -> Result<i32> {
 ///
 /// Pulled out so the boundary (`>`, not `>=`) can be exercised
 /// exhaustively without depending on real-clock timing.
-fn chrono_lease_expired(
-    now: chrono::DateTime<chrono::Utc>,
-    renew_time: chrono::DateTime<chrono::Utc>,
-    lease_duration: chrono::Duration,
-) -> bool {
-    now > renew_time + lease_duration
+fn lease_expired(now: Timestamp, renew_time: Timestamp, lease_duration: SignedDuration) -> bool {
+    now.duration_since(renew_time) > lease_duration
 }
 
 async fn try_acquire(
@@ -796,8 +790,8 @@ async fn try_acquire(
     identity: &str,
     lease_secs: i32,
 ) -> Result<bool> {
-    let now = chrono::Utc::now();
-    let micro_now = MicroTime(chrono_to_timestamp(now)?);
+    let now = Timestamp::now();
+    let micro_now = MicroTime(whole_seconds(now)?);
 
     match leases.get(name).await {
         Ok(mut existing) => {
@@ -819,20 +813,15 @@ async fn try_acquire(
             let unowned = holder.map(str::is_empty).unwrap_or(true);
             let expired = !unowned
                 && match renew_time {
-                    Some(MicroTime(t)) => match timestamp_to_chrono(t) {
-                        Some(renew_chrono) => chrono_lease_expired(
-                            now,
-                            renew_chrono,
-                            chrono::Duration::seconds(lease_dur as i64),
-                        ),
-                        None => {
-                            warn!(
-                                lease = name,
-                                "lease has unrepresentable renew timestamp, treating as expired"
-                            );
-                            true
-                        }
-                    },
+                    Some(MicroTime(renew_time)) => whole_seconds(*renew_time)
+                        .map(|renew_time| {
+                            lease_expired(
+                                now,
+                                renew_time,
+                                SignedDuration::from_secs(i64::from(lease_dur)),
+                            )
+                        })
+                        .unwrap_or(true),
                     None => true,
                 };
 
@@ -884,7 +873,7 @@ async fn renew_existing_lease(
     identity: &str,
     lease_secs: i32,
 ) -> Result<bool> {
-    let now = MicroTime(chrono_to_timestamp(chrono::Utc::now())?);
+    let now = MicroTime(whole_seconds(Timestamp::now())?);
     let spec = lease.spec.get_or_insert_with(Default::default);
     spec.holder_identity = Some(identity.to_string());
     spec.lease_duration_seconds = Some(lease_secs);
@@ -940,7 +929,7 @@ async fn renew_lease(
     // surface as `Err` so the renew loop retries within `renew_deadline`
     // instead of stepping down on a single optimistic-concurrency miss.
     let mut lease = existing;
-    let now = MicroTime(chrono_to_timestamp(chrono::Utc::now())?);
+    let now = MicroTime(whole_seconds(Timestamp::now())?);
     let spec = lease.spec.get_or_insert_with(Default::default);
     spec.holder_identity = Some(identity.to_string());
     spec.lease_duration_seconds = Some(lease_secs);
@@ -1072,53 +1061,53 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn chrono_to_timestamp_now_ok() {
-        assert!(chrono_to_timestamp(chrono::Utc::now()).is_ok());
+    fn whole_seconds_now_ok() {
+        assert!(whole_seconds(Timestamp::now()).is_ok());
     }
 
     #[test]
-    fn chrono_to_timestamp_epoch_ok() {
-        let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap();
-        assert_eq!(chrono_to_timestamp(epoch).unwrap().as_second(), 0);
+    fn whole_seconds_epoch_ok() {
+        let epoch = Timestamp::from_second(0).unwrap();
+        assert_eq!(whole_seconds(epoch).unwrap().as_second(), 0);
     }
 
     // -----------------------------------------------------------------------
-    // chrono_lease_expired boundary
+    // lease_expired boundary
     // -----------------------------------------------------------------------
 
     #[test]
-    fn chrono_lease_expired_strict_at_boundary() {
+    fn lease_expired_strict_at_boundary() {
         // Exactly at the deadline: NOT expired (the condition is `>`,
         // not `>=`). A `>=` mutant would let two replicas race to
         // claim a lease at the exact instant of expiry.
-        let renew = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
-        let lease = chrono::Duration::seconds(15);
+        let renew = Timestamp::from_second(1_000_000).unwrap();
+        let lease = SignedDuration::from_secs(15);
         let now = renew + lease;
-        assert!(!chrono_lease_expired(now, renew, lease));
+        assert!(!lease_expired(now, renew, lease));
     }
 
     #[test]
-    fn chrono_lease_expired_one_second_past() {
-        let renew = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
-        let lease = chrono::Duration::seconds(15);
-        let now = renew + lease + chrono::Duration::seconds(1);
-        assert!(chrono_lease_expired(now, renew, lease));
+    fn lease_expired_one_second_past() {
+        let renew = Timestamp::from_second(1_000_000).unwrap();
+        let lease = SignedDuration::from_secs(15);
+        let now = renew + lease + SignedDuration::from_secs(1);
+        assert!(lease_expired(now, renew, lease));
     }
 
     #[test]
-    fn chrono_lease_expired_well_before() {
-        let renew = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
-        let lease = chrono::Duration::seconds(15);
-        let now = renew + chrono::Duration::seconds(1);
-        assert!(!chrono_lease_expired(now, renew, lease));
+    fn lease_expired_well_before() {
+        let renew = Timestamp::from_second(1_000_000).unwrap();
+        let lease = SignedDuration::from_secs(15);
+        let now = renew + SignedDuration::from_secs(1);
+        assert!(!lease_expired(now, renew, lease));
     }
 
     #[test]
-    fn chrono_lease_expired_well_after() {
-        let renew = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
-        let lease = chrono::Duration::seconds(15);
-        let now = renew + chrono::Duration::seconds(60);
-        assert!(chrono_lease_expired(now, renew, lease));
+    fn lease_expired_well_after() {
+        let renew = Timestamp::from_second(1_000_000).unwrap();
+        let lease = SignedDuration::from_secs(15);
+        let now = renew + SignedDuration::from_secs(60);
+        assert!(lease_expired(now, renew, lease));
     }
 
     // -----------------------------------------------------------------------
@@ -1161,11 +1150,14 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_roundtrip_seconds() {
-        let original = chrono::Utc::now();
-        let secs = chrono::DateTime::from_timestamp(original.timestamp(), 0).unwrap();
-        let ts = chrono_to_timestamp(secs).unwrap();
-        assert_eq!(timestamp_to_chrono(&ts), Some(secs));
+    fn whole_seconds_rounds_down_on_both_sides_of_epoch() {
+        let before_epoch = Timestamp::from_nanosecond(-1).unwrap();
+        let after_epoch = Timestamp::from_nanosecond(1).unwrap();
+        assert_eq!(
+            whole_seconds(before_epoch).unwrap(),
+            Timestamp::from_second(-1).unwrap()
+        );
+        assert_eq!(whole_seconds(after_epoch).unwrap(), Timestamp::UNIX_EPOCH);
     }
 
     // -----------------------------------------------------------------------
@@ -1180,23 +1172,23 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
-        /// `chrono_lease_expired` is `now > renew_time + lease_duration`.
+        /// `lease_expired` is `now.duration_since(renew_time) > lease_duration`.
         /// Encoded as the contract: equality at the deadline is NOT
         /// expired; one nanosecond past IS expired; arbitrary slack on
         /// either side preserves the result.
         #[test]
-        fn prop_chrono_lease_expired_matches_definition(
+        fn prop_lease_expired_matches_definition(
             renew_seconds in 0_i64..2_000_000_000,
             lease_seconds in 1_i64..3600,
             slack_nanos in -10_000_000_000_i64..10_000_000_000,
         ) {
-            let renew = chrono::DateTime::from_timestamp(renew_seconds, 0).unwrap();
-            let lease = chrono::Duration::seconds(lease_seconds);
+            let renew = Timestamp::from_second(renew_seconds).unwrap();
+            let lease = SignedDuration::from_secs(lease_seconds);
             let deadline = renew + lease;
-            let now = deadline + chrono::Duration::nanoseconds(slack_nanos);
+            let now = deadline + SignedDuration::from_nanos(slack_nanos);
 
             let expected = slack_nanos > 0;
-            prop_assert_eq!(chrono_lease_expired(now, renew, lease), expected);
+            prop_assert_eq!(lease_expired(now, renew, lease), expected);
         }
 
         /// At exact equality, `renew_deadline_exceeded` is false (the
@@ -1598,7 +1590,7 @@ mod tests {
         // `renew_existing_lease` -> `replace_lease` (PUT). A 5xx on PUT
         // must propagate, not be silently treated as 409 (conflict).
         let server = MockServer::start().await;
-        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_iso = whole_seconds(Timestamp::now()).unwrap().to_string();
         Mock::given(method("GET"))
             .and(path(
                 "/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease",
@@ -1638,7 +1630,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn lease_held_by(identity: &str) -> serde_json::Value {
-        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_iso = whole_seconds(Timestamp::now()).unwrap().to_string();
         serde_json::json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
@@ -2178,8 +2170,8 @@ mod tests {
     #[tokio::test]
     async fn try_acquire_renews_own_lease() {
         let server = MockServer::start().await;
-        let now = chrono::Utc::now();
-        let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now = Timestamp::now();
+        let now_iso = whole_seconds(now).unwrap().to_string();
         Mock::given(method("GET"))
             .and(path(
                 "/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease",
@@ -2218,8 +2210,8 @@ mod tests {
     async fn try_acquire_waits_when_others_hold_non_expired() {
         let server = MockServer::start().await;
         // Lease is held by "other", renewed just now — not expired.
-        let now = chrono::Utc::now();
-        let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now = Timestamp::now();
+        let now_iso = whole_seconds(now).unwrap().to_string();
         Mock::given(method("GET"))
             .and(path(
                 "/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease",
@@ -2246,8 +2238,9 @@ mod tests {
     async fn try_acquire_takes_over_expired_lease() {
         let server = MockServer::start().await;
         // Lease held by "other" but renewed 60s ago with 15s TTL → expired.
-        let long_ago = (chrono::Utc::now() - chrono::Duration::seconds(60))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let long_ago = whole_seconds(Timestamp::now() - SignedDuration::from_secs(60))
+            .unwrap()
+            .to_string();
         Mock::given(method("GET"))
             .and(path(
                 "/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease",
@@ -2305,7 +2298,7 @@ mod tests {
         // holder_identity. Next replica must take over immediately
         // without waiting for TTL — the whole point of step_down.
         let server = MockServer::start().await;
-        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_iso = whole_seconds(Timestamp::now()).unwrap().to_string();
         Mock::given(method("GET"))
             .and(path(
                 "/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease",
@@ -2358,8 +2351,9 @@ mod tests {
         // `match guard ae.code == 409` to `false` (which would make 409
         // fall through to `Err(e.into())`) survives.
         let server = MockServer::start().await;
-        let long_ago = (chrono::Utc::now() - chrono::Duration::seconds(60))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let long_ago = whole_seconds(Timestamp::now() - SignedDuration::from_secs(60))
+            .unwrap()
+            .to_string();
         Mock::given(method("GET"))
             .and(path(
                 "/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease",
@@ -2492,7 +2486,7 @@ mod tests {
     #[tokio::test]
     async fn clear_holder_skips_when_not_owner() {
         let server = MockServer::start().await;
-        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_iso = whole_seconds(Timestamp::now()).unwrap().to_string();
         Mock::given(method("GET"))
             .and(path("/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2513,7 +2507,7 @@ mod tests {
     #[tokio::test]
     async fn clear_holder_patches_when_owner() {
         let server = MockServer::start().await;
-        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_iso = whole_seconds(Timestamp::now()).unwrap().to_string();
         Mock::given(method("GET"))
             .and(path(
                 "/apis/coordination.k8s.io/v1/namespaces/test-ns/leases/my-lease",
