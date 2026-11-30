@@ -123,9 +123,8 @@ jobs:
           key: cargo-deny-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'deny.toml') }}
           restore-keys: cargo-deny-${{ runner.os }}-
       - name: Install cargo-deny
-        run: |
-          if ! command -v cargo-deny >/dev/null; then
-            cargo install cargo-deny --locked
-          fi
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.1
       - name: cargo deny check
         run: cargo deny check
