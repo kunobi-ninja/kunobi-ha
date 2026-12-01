@@ -4,8 +4,8 @@
 # directory provisions the tools below.
 
 [tools]
-# Match the CI image (`rust:1.94.1-bookworm`) for reproducibility.
-rust = "1.94.1"
+# Match the CI image (`rust:1.95.0-bookworm`) for reproducibility.
+rust = "1.95.0"
 
 # cargo-deny is distributed through aqua in mise's registry.
 "aqua:EmbarkStudios/cargo-deny" = "0.19.4"
@@ -15,7 +15,7 @@ rust = "1.94.1"
 
 [env]
 # Honour the version above, even if a global rustup override is set.
-RUSTUP_TOOLCHAIN = "1.94.1"
+RUSTUP_TOOLCHAIN = "1.95.0"
 
 [tasks.deny]
 description = "Run cargo-deny policy checks."

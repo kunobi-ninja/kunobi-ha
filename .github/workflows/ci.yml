@@ -27,7 +27,7 @@ jobs:
     name: Rust Checks
     runs-on: ubuntu-latest
     container:
-      image: rust:1.94.1-bookworm
+      image: rust:1.95.0-bookworm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -65,10 +65,10 @@ jobs:
       # builds the lib without dev-dependencies, so it's the only place
       # that catches an accidental version pin in `[dependencies]`.
       # We deliberately do NOT use `--all-features` here: the version
-      # proxy features (`v1_32` … `latest`) are mutually exclusive on
+      # proxy features (`v1_33` … `latest`) are mutually exclusive on
       # k8s-openapi, and enabling them all at once is a build error.
       - name: Build lib (minimum supported version)
-        run: cargo build --lib --features v1_32
+        run: cargo build --lib --features v1_33
 
       - name: Build lib (latest)
         run: cargo build --lib --features latest
@@ -106,7 +106,7 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     container:
-      image: rust:1.94.1-bookworm
+      image: rust:1.95.0-bookworm
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7

@@ -4,7 +4,7 @@
 [![Docs.rs](https://img.shields.io/docsrs/kunobi-ha)](https://docs.rs/kunobi-ha)
 [![CI](https://github.com/kunobi-ninja/kunobi-ha/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/kunobi-ninja/kunobi-ha/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![MSRV](https://img.shields.io/badge/MSRV-1.94.1-blue.svg)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.95.0-blue.svg)](Cargo.toml)
 
 Building blocks for high-availability Kubernetes controllers written in Rust.
 
@@ -30,13 +30,17 @@ your own `Cargo.toml`:
 
 ```toml
 [dependencies]
-kunobi-ha = { version = "0.6.1", features = ["v1_32"] }
+kunobi-ha = { version = "0.7", features = ["v1_33"] }
 ```
 
-Available proxy features: `v1_32`, `v1_33`, `v1_34`, `v1_35`, `v1_36`,
+Available proxy features: `v1_33`, `v1_34`, `v1_35`, `v1_36`, `v1_37`,
 `latest`. Pick the **minimum** Kubernetes API version your operator
 needs to support. If you already depend on `k8s-openapi` directly with
 a `v1_xx` feature enabled, you don't need a proxy feature here.
+
+When upgrading to 0.7, update direct dependencies on `kube` to 5.2 and
+`k8s-openapi` to 0.29. The oldest API feature is now `v1_33`. Use HA
+0.6.x if your build still selects `v1_32`.
 
 ### TLS
 
